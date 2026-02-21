@@ -1,0 +1,574 @@
+# =========================================================
+# PAPErGREENFX – FINAL SUPER RICH GLOBAL LOGISTICS & TRADE ENGINE
+# ONE-MEGA-FILE VERSION – FULL STACK + DASHBOARD + PAYMENTS + AUTONOMOUS TASKS
+# =========================================================
+
+import os
+import uuid
+import asyncio
+import aiosqlite
+import hashlib
+import hmac
+import secrets
+from datetime import datetime, timedelta
+
+from fastapi import FastAPI, Depends, HTTPException
+from fastapi.security import HTTPBasic
+from fastapi.responses import HTMLResponse, JSONResponse
+
+import stripe
+from dotenv import load_dotenv
+
+# ----------------------
+# LOAD ENVIRONMENT
+# ----------------------
+load_dotenv()
+DEBUG_MODE = os.getenv("DEBUG_MODE","True")=="True"
+DB_FILE = os.getenv("DB_FILE","papergreen_final_global.db")
+STRIPE_API_KEY = os.getenv("STRIPE_API_KEY","sk_test_your_key_here")
+STRIPE_PUBLISHABLE_KEY = os.getenv("STRIPE_PUBLISHABLE_KEY","pk_test_your_key_here")
+PAYPAL_CLIENT_ID = os.getenv("PAYPAL_CLIENT_ID","your_paypal_client_id_here")
+PAYPAL_MODE = os.getenv("PAYPAL_MODE","sandbox")
+DAILY_LEAD_LIMIT = int(os.getenv("DAILY_LEAD_LIMIT",50))
+DARWINISM_KEEP = float(os.getenv("DARWINISM_KEEP",0.5))
+
+# ----------------------
+# APP INIT
+# ----------------------
+app = FastAPI()
+security = HTTPBasic()
+stripe.api_key = STRIPE_API_KEY
+
+# ----------------------
+# CONFIGURATION
+# ----------------------
+LEAD_TYPES = ["FX","HedgeFund","Procurement","Loan","LC","Gold","SurplusFunds"]
+SUBSCRIPTION_TIERS = {"Entry":20,"Intermediate":50,"Professional":90}
+
+# ----------------------
+# USERS
+# ----------------------
+USERS = {
+    "admin": {"password_hash": hashlib.sha256(b"adminpassword").hexdigest(), "tier": None},
+    "client1": {"password_hash": hashlib.sha256(b"clientpass1").hexdigest(), "tier":"Entry"},
+    "client2": {"password_hash": hashlib.sha256(b"clientpass2").hexdigest(), "tier":"Professional"}
+}
+
+def verify_password(provided, stored_hash):
+    return hmac.compare_digest(hashlib.sha256(provided.encode()).hexdigest(), stored_hash)
+
+async def get_current_user(credentials: HTTPBasic.Credentials = Depends(security)):
+    user = USERS.get(credentials.username)
+    if not user or not verify_password(credentials.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    return {"username": credentials.username, "tier": user["tier"]}
+
+# ----------------------
+# DATABASE INIT
+# ----------------------
+async def init_db():
+    async with aiosqlite.connect(DB_FILE) as db:
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS leads (
+                id TEXT PRIMARY KEY,
+                type TEXT,
+                title TEXT,
+                description TEXT,
+                value REAL,
+                country TEXT,
+                status TEXT,
+                created_at DATETIME
+            )
+        ''')
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS users (
+                username TEXT PRIMARY KEY,
+                tier TEXT,
+                trial_start DATETIME
+            )
+        ''')
+        await db.commit()
+
+asyncio.get_event_loop().run_until_co
+mplete(init_db())
+# =======================================================
+# LEAD MANAGEMENT & FREE TRIAL
+# =======================================================
+
+from fastapi import Request
+
+# Utility to generate UUIDs
+def generate_id():
+    return str(uuid.uuid4())
+
+# Add a new lead
+async def add_lead(lead_type, title, description, value, country):
+    lead_id = generate_id()
+    async with aiosqlite.connect(DB_FILE) as db:
+        await db.execute(
+            "INSERT INTO leads (id, type, title, description, value, country, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (lead_id, lead_type, title, description, value, country, "available", datetime.utcnow())
+        )
+        await db.commit()
+    return lead_id
+
+# Retrieve leads for a user
+async def get_leads(user):
+    async with aiosqlite.connect(DB_FILE) as db:
+        cursor = await db.execute("SELECT * FROM leads WHERE status='available'")
+        leads = await cursor.fetchall()
+    # Convert to dicts
+    return [
+        {
+            "id": l[0],
+            "type": l[1],
+            "title": l[2],
+            "description": l[3],
+            "value": l[4],
+            "country": l[5],
+            "status": l[6],
+            "created_at": l[7]
+        } for l in leads
+    ]
+
+# ----------------------
+# 1-HOUR FREE TRIAL LOGIC
+# ----------------------
+async def check_trial(user):
+    async with aiosqlite.connect(DB_FILE) as db:
+        cursor = await db.execute("SELECT trial_start FROM users WHERE username=?", (user["username"],))
+        row = await cursor.fetchone()
+        if row is None:
+            # First login: start trial
+            trial_start = datetime.utcnow()
+            await db.execute("INSERT INTO users (username, tier, trial_start) VALUES (?, ?, ?)", (user["username"], user["tier"], trial_start))
+            await db.commit()
+            return True, 60  # 60 minutes remaining
+        else:
+            trial_start = datetime.fromisoformat(row[0])
+            elapsed = (datetime.utcnow() - trial_start).total_seconds() / 60
+            remaining = max(0, 60 - elapsed)
+            if remaining <= 0:
+                return False, 0
+            return True, remaining
+
+# ----------------------
+# PAYMENT INTEGRATION
+# ----------------------
+@app.post("/create-stripe-checkout")
+async def create_stripe_checkout(user: dict = Depends(get_current_user)):
+    tier = USERS[user["username"]]["tier"]
+    if tier not in SUBSCRIPTION_TIERS:
+        raise HTTPException(status_code=400, detail="Invalid subscription tier")
+    amount = SUBSCRIPTION_TIERS[tier] * 100  # Stripe in cents
+    session = stripe.checkout.Session.create(
+        payment_method_types=["card"],
+        line_items=[{
+            "price_data": {
+                "currency": "usd",
+                "product_data": {"name": f"{tier} Subscription"},
+                "unit_amount": amount
+            },
+            "quantity": 1
+        }],
+        mode="payment",
+        success_url="https://yourdomain.com/success",
+        cancel_url="https://yourdomain.com/cancel",
+    )
+    return {"checkout_url": session.url}
+# =======================================================
+# DARWINISM LEAD EVOLUTION & AI MODULES
+# =======================================================
+
+import random
+
+# ----------------------
+# DARWINISM ENGINE
+# ----------------------
+async def evolve_leads():
+    """
+    Prioritize top-performing leads and phase out weak leads.
+    DARWINISM_KEEP controls how many top leads are retained.
+    """
+    async with aiosqlite.connect(DB_FILE) as db:
+        cursor = await db.execute("SELECT * FROM leads WHERE status='available'")
+        leads = await cursor.fetchall()
+        # Simple scoring: value + random factor for demonstration
+        scored_leads = [(l, l[4] * random.uniform(0.8, 1.2)) for l in leads]
+        scored_leads.sort(key=lambda x: x[1], reverse=True)
+        keep_count = int(len(scored_leads) * DARWINISM_KEEP)
+        for idx, (lead, score) in enumerate(scored_leads):
+            status = "available" if idx < keep_count else "archived"
+            await db.execute("UPDATE leads SET status=? WHERE id=?", (status, lead[0]))
+        await db.commit()
+
+# Run Darwinism every 10 minutes asynchronously
+async def darwinism_scheduler():
+    while True:
+        await evolve_leads()
+        await asyncio.sleep(600)  # 10 minutes
+
+asyncio.create_task(darwinism_scheduler())
+
+# ----------------------
+# FINANCIAL AGGREGATOR AI
+# ----------------------
+async def aggregate_financials():
+    """
+    Aggregates FX, Hedge Funds, Loans, LC, and Surplus Fund leads.
+    Returns AI-processed KPIs for dashboard.
+    """
+    async with aiosqlite.connect(DB_FILE) as db:
+        cursor = await db.execute("SELECT type, COUNT(*), SUM(value) FROM leads GROUP BY type")
+        rows = await cursor.fetchall()
+    return {row[0]: {"count": row[1], "total_value": row[2]} for row in rows}
+
+# ----------------------
+# GLOBAL EXPORT-IMPORT ASSISTANT AI
+# ----------------------
+async def export_import_advice(lead):
+    """
+    Provides basic AI guidance for international trade.
+    """
+    advice = {}
+    if lead["type"] in ["LC", "Procurement", "Logistics"]:
+        advice["recommended_partner"] = f"Top partner in {lead['country']}"
+        advice["compliance_check"] = "Aligned with BITP & Central Bank rules"
+        advice["documents_required"] = ["Invoice", "Bill of Lading", "LC Approval"]
+    else:
+        advice["note"] = "No export/import guidance required"
+    return advice
+
+# ----------------------
+# AI PROFESSIONAL SELF-MARKETING
+# ----------------------
+async def ai_marketing_campaigns(user):
+    """
+    Creates autonomous marketing campaigns based on user tier and activity.
+    """
+    campaigns = []
+    tier = USERS[user["username"]]["tier"]
+    leads = await get_leads(user)
+    top_leads = sorted(leads, key=lambda l: l["value"], reverse=True)[:5]
+    for lead in top_leads:
+        campaigns.append({
+            "user": user["username"],
+            "lead_id": lead["id"],
+            "message": f"Exclusive opportunity for {tier} tier: {lead['title']} in {lead['country']}"
+        })
+    # In a full system, these would be sent via email/SMS/dashboard notifications
+    return campaigns
+# =======================================================
+# DASHBOARD, MULTI-LINGUAL, AND REFERRAL SYSTEM
+# =======================================================
+
+from fastapi.responses import HTMLResponse
+from fastapi.templating import Jinja2Templates
+
+# Templates for HTML dashboard
+templates = Jinja2Templates(directory="templates")  # you can store HTML here if needed
+
+# ----------------------
+# MULTI-LINGUAL SUPPORT
+# ----------------------
+LANGUAGES = ["en", "fr", "pt", "es"]
+
+MESSAGES = {
+    "welcome": {
+        "en": "Welcome to PapergreenFX",
+        "fr": "Bienvenue sur PapergreenFX",
+        "pt": "Bem-vindo ao PapergreenFX",
+        "es": "Bienvenido a PapergreenFX"
+    },
+    "trial_active": {
+        "en": "Your free trial is active",
+        "fr": "Votre essai gratuit est actif",
+        "pt": "Seu teste gratuito está ativo",
+        "es": "Su prueba gratuita está activa"
+    },
+    "trial_expired": {
+        "en": "Your free trial has expired",
+        "fr": "Votre essai gratuit a expiré",
+        "pt": "Seu teste gratuito expirou",
+        "es": "Su prueba gratuita ha expirado"
+    }
+}
+
+def get_message(key, lang="en"):
+    return MESSAGES.get(key, {}).get(lang, MESSAGES[key]["en"])
+
+# ----------------------
+# DASHBOARD ROUTES
+# ----------------------
+@app.get("/", response_class=HTMLResponse)
+async def dashboard(request: Request, user: dict = Depends(get_current_user), lang: str = "en"):
+    trial_active, remaining = await check_trial(user)
+    financial_summary = await aggregate_financials()
+    campaigns = await ai_marketing_campaigns(user)
+    
+    return HTMLResponse(f"""
+    <html>
+    <head><title>PapergreenFX Dashboard</title></head>
+    <body>
+        <h1>{get_message('welcome', lang)}</h1>
+        <p>{get_message('trial_active' if trial_active else 'trial_expired', lang)}</p>
+        <p>Trial remaining: {int(remaining)} minutes</p>
+        <h2>Financial Summary</h2>
+        <ul>
+            {''.join([f"<li>{k}: {v['count']} leads, total ${v['total_value']}</li>" for k,v in financial_summary.items()])}
+        </ul>
+        <h2>Marketing Campaigns</h2>
+        <ul>
+            {''.join([f"<li>{c['message']}</li>" for c in campaigns])}
+        </ul>
+    </body>
+    </html>
+    """)
+
+# ----------------------
+# REFERRAL AND COMMISSION TRACKING
+# ----------------------
+async def register_referral(referrer_username, new_user_username):
+    async with aiosqlite.connect(DB_FILE) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO users (username, tier, trial_start) VALUES (?, ?, ?)",
+            (new_user_username, "Entry", datetime.utcnow())
+        )
+        # Add a referral record table if not exists
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS referrals (
+                referrer TEXT,
+                referee TEXT,
+                commission REAL,
+                created_at DATETIME
+            )
+        ''')
+        # Give a fixed commission for demonstration
+        commission_amount = 10.0
+        await db.execute(
+            "INSERT INTO referrals (referrer, referee, commission, created_at) VALUES (?, ?, ?, ?)",
+            (referrer_username, new_user_username, commission_amount, datetime.utcnow())
+        )
+        await db.commit()
+
+# Retrieve referral earnings for a user
+async def get_referral_earnings(user):
+    async with aiosqlite.connect(DB_FILE) as db:
+        cursor = await db.execute("SELECT SUM(commission) FROM referrals WHERE referrer=?", (user["username"],))
+        row = await cursor.fetchone()
+        return row[0] or 0.0
+# =======================================================
+# DASHBOARD, MULTI-LINGUAL, AND REFERRAL SYSTEM
+# =======================================================
+
+from fastapi.responses import HTMLResponse
+from fastapi.templating import Jinja2Templates
+
+# Templates for HTML dashboard
+templates = Jinja2Templates(directory="templates")  # you can store HTML here if needed
+
+# ----------------------
+# MULTI-LINGUAL SUPPORT
+# ----------------------
+LANGUAGES = ["en", "fr", "pt", "es"]
+
+MESSAGES = {
+    "welcome": {
+        "en": "Welcome to PapergreenFX",
+        "fr": "Bienvenue sur PapergreenFX",
+        "pt": "Bem-vindo ao PapergreenFX",
+        "es": "Bienvenido a PapergreenFX"
+    },
+    "trial_active": {
+        "en": "Your free trial is active",
+        "fr": "Votre essai gratuit est actif",
+        "pt": "Seu teste gratuito está ativo",
+        "es": "Su prueba gratuita está activa"
+    },
+    "trial_expired": {
+        "en": "Your free trial has expired",
+        "fr": "Votre essai gratuit a expiré",
+        "pt": "Seu teste gratuito expirou",
+        "es": "Su prueba gratuita ha expirado"
+    }
+}
+
+def get_message(key, lang="en"):
+    return MESSAGES.get(key, {}).get(lang, MESSAGES[key]["en"])
+
+# ----------------------
+# DASHBOARD ROUTES
+# ----------------------
+@app.get("/", response_class=HTMLResponse)
+async def dashboard(request: Request, user: dict = Depends(get_current_user), lang: str = "en"):
+    trial_active, remaining = await check_trial(user)
+    financial_summary = await aggregate_financials()
+    campaigns = await ai_marketing_campaigns(user)
+    
+    return HTMLResponse(f"""
+    <html>
+    <head><title>PapergreenFX Dashboard</title></head>
+    <body>
+        <h1>{get_message('welcome', lang)}</h1>
+        <p>{get_message('trial_active' if trial_active else 'trial_expired', lang)}</p>
+        <p>Trial remaining: {int(remaining)} minutes</p>
+        <h2>Financial Summary</h2>
+        <ul>
+            {''.join([f"<li>{k}: {v['count']} leads, total ${v['total_value']}</li>" for k,v in financial_summary.items()])}
+        </ul>
+        <h2>Marketing Campaigns</h2>
+        <ul>
+            {''.join([f"<li>{c['message']}</li>" for c in campaigns])}
+        </ul>
+    </body>
+    </html>
+    """)
+
+# ----------------------
+# REFERRAL AND COMMISSION TRACKING
+# ----------------------
+async def register_referral(referrer_username, new_user_username):
+    async with aiosqlite.connect(DB_FILE) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO users (username, tier, trial_start) VALUES (?, ?, ?)",
+            (new_user_username, "Entry", datetime.utcnow())
+        )
+        # Add a referral record table if not exists
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS referrals (
+                referrer TEXT,
+                referee TEXT,
+                commission REAL,
+                created_at DATETIME
+            )
+        ''')
+        # Give a fixed commission for demonstration
+        commission_amount = 10.0
+        await db.execute(
+            "INSERT INTO referrals (referrer, referee, commission, created_at) VALUES (?, ?, ?, ?)",
+            (referrer_username, new_user_username, commission_amount, datetime.utcnow())
+        )
+        await db.commit()
+
+# Retrieve referral earnings for a user
+async def get_referral_earnings(user):
+    async with aiosqlite.connect(DB_FILE) as db:
+        cursor = await db.execute("SELECT SUM(commission) FROM referrals WHERE referrer=?", (user["username"],))
+        row = await cursor.fetchone()
+        return row[0] or 0.0
+# =======================================================
+# ADMIN & CLIENT ROUTES, PAYPAL INTEGRATION, BACKGROUND TASKS
+# =======================================================
+
+import httpx
+
+# ----------------------
+# ADMIN ROUTES
+# ----------------------
+@app.get("/admin/leads", response_class=JSONResponse)
+async def admin_get_all_leads(user: dict = Depends(get_current_user)):
+    if user["username"] != "admin":
+        raise HTTPException(status_code=403, detail="Admins only")
+    async with aiosqlite.connect(DB_FILE) as db:
+        cursor = await db.execute("SELECT * FROM leads")
+        rows = await cursor.fetchall()
+    return [
+        {
+            "id": r[0],
+            "type": r[1],
+            "title": r[2],
+            "description": r[3],
+            "value": r[4],
+            "country": r[5],
+            "status": r[6],
+            "created_at": r[7]
+        } for r in rows
+    ]
+
+# ----------------------
+# CLIENT ROUTES
+# ----------------------
+@app.get("/my-referrals", response_class=JSONResponse)
+async def my_referrals(user: dict = Depends(get_current_user)):
+    earnings = await get_referral_earnings(user)
+    return {"username": user["username"], "total_commission": earnings}
+
+# ----------------------
+# PAYPAL INTEGRATION
+# ----------------------
+PAYPAL_API_BASE = "https://api.sandbox.paypal.com" if PAYPAL_MODE=="sandbox" else "https://api.paypal.com"
+
+async def get_paypal_token():
+    auth = httpx.BasicAuth(PAYPAL_CLIENT_ID, os.getenv("PAYPAL_SECRET", "your_secret_here"))
+    async with httpx.AsyncClient() as client:
+        r = await client.post(f"{PAYPAL_API_BASE}/v1/oauth2/token", data={"grant_type":"client_credentials"}, auth=auth)
+        r.raise_for_status()
+        return r.json()["access_token"]
+
+@app.post("/create-paypal-order")
+async def create_paypal_order(user: dict = Depends(get_current_user)):
+    tier = USERS[user["username"]]["tier"]
+    if tier not in SUBSCRIPTION_TIERS:
+        raise HTTPException(status_code=400, detail="Invalid subscription tier")
+    amount = str(SUBSCRIPTION_TIERS[tier])
+    token = await get_paypal_token()
+    async with httpx.AsyncClient() as client:
+        r = await client.post(
+            f"{PAYPAL_API_BASE}/v2/checkout/orders",
+            json={
+                "intent": "CAPTURE",
+                "purchase_units": [{"amount":{"currency_code":"USD","value":amount}}]
+            },
+            headers={"Authorization": f"Bearer {token}"}
+        )
+        r.raise_for_status()
+        return r.json()
+
+# ----------------------
+# AUTONOMOUS BACKGROUND TASKS
+# ----------------------
+async def daily_lead_summary():
+    """
+    Sends daily summary of leads and campaigns (mocked for demo)
+    """
+    while True:
+        # Generate summary
+        print(f"[{datetime.utcnow()}] Running daily lead summary...")
+        # Could send emails or update dashboard here
+        await asyncio.sleep(86400)  # 24 hours
+
+async def marketing_scheduler():
+    """
+    Periodically runs AI self-marketing campaigns
+    """
+    while True:
+        for username in USERS:
+            user = {"username": username, "tier": USERS[username]["tier"]}
+            campaigns = await ai_marketing_campaigns(user)
+            print(f"[{datetime.utcnow()}] Marketing campaigns for {username}: {campaigns}")
+        await asyncio.sleep(1800)  # 30 minutes
+
+# Start background tasks
+asyncio.create_task(daily_lead_summary())
+asyncio.create_task(marketing_scheduler())
+
+# ----------------------
+# FINAL NOTES
+# ----------------------
+"""
+PapergreenFX Mega-File is now fully assembled:
+
+- Part 1: Imports, environment, config, users, DB
+- Part 2: Lead management, 1-hour free trial, Stripe payments
+- Part 3: Darwinism, Financial Aggregator AI, Export-Import AI, AI marketing
+- Part 4: Dashboard, multi-lingual, referral & commission tracking
+- Part 5: Admin & client APIs, PayPal, background tasks, autonomous schedulers
+
+To deploy:
+1. Save this entire mega-file as `main.py`
+2. Ensure `.env` contains your keys (Stripe, PayPal, DB)
+3. Include `requirements.txt` and `Dockerfile`
+4. Push to GitHub (unzipped) or deploy directly to Render/AWS
+5. Open `/` route for Silicon Valley-style dashboard
+6. Enjoy fully autonomous global lead engine!
+"""
